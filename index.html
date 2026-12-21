@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="果力全开">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#079de6">
+<title>果力全开 · AIR SLICE</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<video id="camera" autoplay muted playsinline webkit-playsinline disablepictureinpicture aria-hidden="true"></video>
+<canvas id="scene"></canvas>
+<main id="home">
+<h1 class="sr">果力全开 AIR SLICE</h1>
+<div class="actions">
+<button class="big primary" id="start"><i data-icon="video"></i>开启摄像头挑战</button>
+<button class="big alt" id="practice"><i data-icon="touch"></i>触屏试玩</button>
+<div class="tag">30 秒挑战 · 架好手机，挥手切水果</div>
+</div>
+</main>
+<div id="best" class="badge"><i data-icon="cup"></i> 最高分 <b id="record">0</b></div>
+<nav>
+<button id="help" title="玩法说明" aria-label="玩法说明"><i data-icon="help"></i></button>
+<button id="sound" title="音效" aria-label="音效"><i data-icon="sound"></i></button>
+<button id="full" title="全屏" aria-label="全屏"><i data-icon="full"></i></button>
+<button id="pause" title="暂停" aria-label="暂停" hidden><i data-icon="pause"></i></button>
+<button id="back" title="返回首页" aria-label="返回首页" hidden><i data-icon="home"></i></button>
+</nav>
+<button class="badge" id="rec" aria-pressed="false" title="录制本局画面，包含人物和环境，无声音"><span></span>本局录像 <b>关</b></button>
+<div id="notice" hidden role="status"></div>
+<div id="shade" hidden>
+<section id="panel" role="dialog" aria-modal="true" aria-labelledby="heading">
+<div class="eyebrow">AIR SLICE</div>
+<h2 id="heading"></h2>
+<div id="copy"></div>
+<div id="buttons"></div>
+</section>
+</div>
+<script src="game.js"></script>
+</body>
+</html>
