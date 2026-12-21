@@ -26,6 +26,34 @@ let score=0,combo=0,maxCombo=0,count=0,elapsed=0,lastCut=-2,next=0,wave=0,remain
 let objects=[],pieces=[],drops=[],texts=[],hands=[],lastSeen=0,steady=0,prev=performance.now();
 let enableRec=false,recorder,download,saveTask,noticeTimeout;
 let best=0,topInset=0,leftInset=0,busyModel=null;
+const profiles=[
+ {name:'标准',gap:95,threshold:.14,pad:4,extra:5},
+ {name:'高灵敏度',gap:155,threshold:.085,pad:8,extra:12},
+ {name:'极速',gap:210,threshold:.065,pad:12,extra:17}
+];
+let level=1,handCount=1,loadedHands=0;
+try{
+ const saved=JSON.parse(localStorage.airSlicePrefs||'{}');
+ if([0,1,2].includes(saved.level))level=saved.level;
+ if(saved.handCount===2)handCount=2;
+}catch{}
+function displaySettings(){
+ $('sensitivity').textContent=(handCount===1?'单手':'双手')+' · '+profiles[level].name+'　设置';
+}
+displaySettings();
+$('sensitivity').onclick=()=>{
+ function group(title,key,items,selected){
+  return '<fieldset><legend>'+title+'</legend><div>'+items.map((t,i)=>'<label><input type="radio" name="'+key+'" value="'+i+'" '+(selected===i?'checked':'')+'><span>'+t+'</span></label>').join('')+'</div></fieldset>';
+ }
+ modal('手势设置',group('追踪方式','countHands',['单手优先','双手同时'],handCount-1)+
+  group('切割灵敏度','sens',profiles.map(x=>x.name),level)+
+  '<p>快速挥手建议用单手，另一只手放在镜头外。光线从正面照过来，更容易看清指尖。</p><p>极速档允许更长的短暂遮挡，切割范围更宽。如果抖动也会切中，请调回标准档。</p>',[['保存设置',()=>{
+    handCount=1+Number(document.querySelector('[name=countHands]:checked').value);
+    level=Number(document.querySelector('[name=sens]:checked').value);
+    try{localStorage.airSlicePrefs=JSON.stringify({handCount,level})}catch{}
+    displaySettings();screen('home');
+  }],['取消',()=>screen('home')]]);
+};
 try{best=Number(localStorage.airSliceBest)||0}catch{}
 function resize(){
  if(recorder && recorder.state!=='inactive')return;
@@ -82,7 +110,7 @@ function tone(hz,len=.13,end=hz,volume=.09,delay=0){
 $('sound').onclick=()=>{unlock();muted=!muted;icon($('sound').firstChild,muted?'mute':'sound');tone(880)};
 $('full').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}catch{notify('请按 F11 切换全屏',2000)}};
 document.onfullscreenchange=()=>icon($('full').firstChild,document.fullscreenElement?'shrink':'full');
-$('help').onclick=()=>modal('怎么玩？','<p><strong>先架好手机</strong><br>在 Safari 中打开网页，允许前置摄像头访问。后退一点，让上半身和手掌都能入镜。</p><p><strong>伸出食指</strong><br>看见指尖光点后保持片刻。倒数结束，用单手或双手划过水果，每个 10 分。</p><p><strong>挑战连击</strong><br>0.8 秒内连续切中，每个多得 5 分。手离开画面一会儿就会暂停。</p><small>画面仅在本机处理。触屏试玩时直接在屏幕上滑动。</small>',[['知道了',()=>screen('home')]]);
+$('help').onclick=()=>modal('怎么玩？','<p><strong>先架好手机</strong><br>在 Safari 中打开网页，允许前置摄像头访问。后退一点，让上半身和手掌都能入镜。</p><p><strong>伸出食指</strong><br>看见指尖光点后保持片刻。倒数结束，按首页设置用单手或双手划过水果，每个 10 分。</p><p><strong>挑战连击</strong><br>0.8 秒内连续切中，每个多得 5 分。手离开画面一会儿就会暂停。</p><small>画面仅在本机处理。触屏试玩时直接在屏幕上滑动。</small>',[['知道了',()=>screen('home')]]);
 $('rec').onclick=()=>{
  enableRec=!enableRec;$('rec').setAttribute('aria-pressed',enableRec);$('rec').lastChild.textContent=enableRec?'开':'关';
  notify(enableRec?'将录制本局画面，含人物与背景，无声音，仅保存在本机':'录像已关闭',3300);
@@ -106,6 +134,8 @@ function stopRecording(){
  if(download)URL.revokeObjectURL(download);download=null;
 }
 function closeCam(){
+ if(videoCallback!==null)video.cancelVideoFrameCallback?.(videoCallback);
+ videoCallback=null;frameId=0;
  stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;previousFrame=-1;hands=[];
 }
 function home(){
@@ -117,14 +147,33 @@ function resetRecordingOption(){
 }
 $('back').onclick=home;
 async function model(){
- if(tracker)return tracker;
- const {HandLandmarker,FilesetResolver}=await import(src('lib/vision_bundle.js'));
+ if(tracker){
+  if(loadedHands!==handCount){await tracker.setOptions({numHands:handCount});loadedHands=handCount}
+  return tracker;
+ }
+ const [{HandLandmarker,FilesetResolver},response]=await Promise.all([import(src('lib/vision_bundle.js')),fetch(src('lib/hand.task'))]);
+ if(!response.ok)throw new Error('Model '+response.status);
  const wasm=await FilesetResolver.forVisionTasks('lib');
  for(const k of ['wasmLoaderPath','wasmBinaryPath'])wasm[k]=src(wasm[k]);
- const response=await fetch(src('lib/hand.task'));
- if(!response.ok)throw new Error('Model '+response.status);
- const modelAssetBuffer=new Uint8Array(await response.arrayBuffer());
- tracker=await HandLandmarker.createFromOptions(wasm,{baseOptions:{modelAssetBuffer},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.48,minHandPresenceConfidence:.45,minTrackingConfidence:.45});
+ let received=0;
+ async function readAsset(res){
+  if(!res.ok)throw new Error('Resource '+res.status);
+  if(!res.body?.getReader)return new Uint8Array(await res.arrayBuffer());
+  const reader=res.body.getReader(),chunks=[];
+  while(true){
+   const {done,value}=await reader.read();if(done)break;
+   chunks.push(value);received+=value.byteLength;
+   if(phase==='load'&&mode==='hand')notify('手部识别加载中 · '+(received/1048576).toFixed(1)+' / '+((7819105+(wasm.wasmBinaryPath.includes('nosimd')?9448638:9574032))/1048576).toFixed(1)+' MB');
+  }
+  return new Uint8Array(await new Blob(chunks).arrayBuffer());
+ }
+ const [modelAssetBuffer,bytes]=await Promise.all([readAsset(response),fetch(wasm.wasmBinaryPath).then(readAsset)]);
+ if(phase==='load'&&mode==='hand')notify('正在启动指尖追踪…');
+ const url=URL.createObjectURL(new Blob([bytes],{type:'application/wasm'}));
+ loadedHands=handCount;
+ try{
+  tracker=await HandLandmarker.createFromOptions({...wasm,wasmBinaryPath:url},{baseOptions:{modelAssetBuffer},runningMode:'VIDEO',numHands:loadedHands,minHandDetectionConfidence:.38,minHandPresenceConfidence:.35,minTrackingConfidence:.32});
+ }finally{URL.revokeObjectURL(url)}
  return tracker;
 }
 function failCamera(error){
@@ -144,7 +193,7 @@ async function start(m){
  try{
   if(!navigator.mediaDevices?.getUserMedia)throw {name:'Unsupported'};
   video.muted=true;video.playsInline=true;
-  const feed=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'user'},width:{ideal:960},height:{ideal:720},frameRate:{ideal:30}},audio:false});
+  const feed=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'user'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:60,max:60}},audio:false});
   if(id!==session){feed.getTracks().forEach(t=>t.stop());return}
   stream=feed;video.srcObject=stream;
   feed.getVideoTracks()[0].onended=()=>{if(session===id)failCamera({name:'AbortError'})};
@@ -152,7 +201,10 @@ async function start(m){
   await video.play();if(id!==session)return;
   busyModel ||= model().finally(()=>busyModel=null);
   await busyModel;if(id!==session)return;
-  screen('ready');notify('架好手机，举起手，让食指尖出现在画面里');
+  if(loadedHands!==handCount)await model();
+  if(id!==session)return;
+  watchVideo(id);
+  screen('ready');notify(handCount===1?'单手模式 · 举起一只手，伸出食指':'双手模式 · 举手定位，伸出食指');
  }catch(e){if(session===id)failCamera(e)}
 }
 $('start').onclick=()=>start('hand');$('practice').onclick=()=>start('mouse');
@@ -204,35 +256,85 @@ function backdrop(){
  }else{c.fillStyle='#037dda';c.fillRect(0,0,W,H)}
 }
 const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
-function track(now){
- if(video.readyState<2||video.currentTime===previousFrame)return;
- previousFrame=video.currentTime;
- const r=frameRect(video.videoWidth,video.videoHeight);
- const points=tracker.detectForVideo(video,now).landmarks.map(l=>({x:r.x+(1-l[8].x)*r.w,y:r.y+l[8].y*r.h,t:now})).filter(p=>p.x>=0&&p.x<=W&&p.y>=0&&p.y<=H);
- // Match closest pairs first to avoid swaps when the detector reorders hands.
- const pairs=[],matched=new Map(),used=new Set();
- for(const h of hands)for(const p of points)pairs.push({p,h,d:distance(h.p,p)});
- for(const {p,h,d} of pairs.sort((a,b)=>a.d-b.d)){
-  const dt=now-h.p.t;
-  if(dt<190&&d<Math.min(W*.44,125+dt*3.5)&&!used.has(h)&&!matched.has(p)){used.add(h);matched.set(p,h)}
+let frameId=0,videoCallback=null,frameTime=-1;
+function watchVideo(id){
+ if(!video.requestVideoFrameCallback)return;
+ function sent(now){
+  if(id!==session)return;
+  frameTime=now;frameId++;
+  videoCallback=video.requestVideoFrameCallback(sent);
  }
- hands=points.map(p=>advance(matched.get(p),p));
- if(hands.length){
+ videoCallback=video.requestVideoFrameCallback(sent);
+}
+function track(now){
+ if(video.readyState<2 || !video.videoWidth)return;
+ // Some browsers advance currentTime even when the same video frame is displayed.
+ const stamp=frameId&&now-frameTime<110?frameId:video.currentTime;
+ if(stamp===previousFrame)return;
+ previousFrame=stamp;
+ const r=frameRect(video.videoWidth,video.videoHeight);
+ const result=tracker.detectForVideo(video,now);
+ const map=p=>({x:r.x+(1-p.x)*r.w,y:r.y+p.y*r.h});
+ const points=result.landmarks.map((l,i)=>{
+  const side=result.handedness?.[i]?.[0],base=map(l[9]),tip=map(l[8]);
+  return {...tip,t:now,clock:elapsed,base,size:distance(map(l[0]),base),id:side?.categoryName,conf:side?.score||0};
+ }).filter(p=>p.x>=-18&&p.x<=W+18&&p.y>=-18&&p.y<=H+18);
+ follow(points,now);
+}
+function follow(points,now){
+ const cfg=profiles[level],pairs=[],matched=new Map(),used=new Set();
+ for(const h of hands)for(const p of points){
+  const a=h.p,dt=now-a.t;
+  if(dt<=0||dt>cfg.gap)continue;
+  const d=distance(a,p),m=distance(a.base,p.base),size=Math.max(25,a.size,p.size);
+  const swap=a.id&&p.id&&a.id!==p.id&&Math.min(a.conf,p.conf)>.85;
+  // Reconnect short gaps only when palm, hand size and direction agree.
+  if(swap && (h.missing||d>size*1.4))continue;
+  if(Math.min(a.size,p.size)<size*.38||Math.abs(d-m)>size*2.2+40)continue;
+  if(d>Math.min(Math.hypot(W,H)*.88,120+dt*(level===2?7.2:5.6)))continue;
+  const forward=h.vx*(p.x-a.x)+h.vy*(p.y-a.y);
+  const priorSpeed=Math.hypot(h.vx,h.vy);
+  if(h.missing&&d>size*2.5&&priorSpeed>.3&&forward<-.45*d*priorSpeed)continue;
+  const pred={x:a.x+h.vx*Math.min(dt,55),y:a.y+h.vy*Math.min(dt,55)};
+  pairs.push({p,h,cost:.5*distance(pred,p)+.25*d+.25*m+(swap?size*2:0)});
+ }
+ for(const {p,h} of pairs.sort((a,b)=>a.cost-b.cost)){
+  if(!used.has(h)&&!matched.has(p)){used.add(h);matched.set(p,h)}
+ }
+ const nextHands=points.map(p=>advance(matched.get(p),p));
+ for(const h of hands){
+  if(used.has(h)||now-h.p.t>cfg.gap||nextHands.length>=handCount)continue;
+  h.missing=true;nextHands.push(h);
+ }
+ hands=nextHands;
+ if(points.length){
   lastSeen=now;
   if(!steady)steady=now;
   if(now-steady>650){
    if(phase==='ready')countdown();
    else if(phase==='lost'){screen('play');if(recorder?.state==='paused')recorder.resume()}
   }
- }else steady=0;
+ }else if(!hands.length)steady=0;
 }
 function advance(h,p){
- if(!h)return {p,path:[p]};
- const a=h.p,dt=p.t-a.t;
- if(phase==='play'&&distance(a,p)>Math.max(mode==='hand'?4:1,dt*(mode==='hand'?.19:.07)))slice(a,p);
- h.path.push(p);h.p=p;
+ if(!h)return {p,path:[p],vx:0,vy:0};
+ const a=h.p,dt=Math.max(1,p.t-a.t),cfg=profiles[level],hand=mode==='hand';
+ const dist=distance(a,p);
+ // Suppress small jitter while leaving fast movement unfiltered.
+ if(hand&&dist<5){
+  const weight=.34+dist*.11;
+  p.x=a.x+(p.x-a.x)*weight;p.y=a.y+(p.y-a.y)*weight;
+ }
+ const moved=distance(a,p),speed=moved/dt;
+ h.vx=(p.x-a.x)/dt;h.vy=(p.y-a.y)/dt;
+ if(phase==='play'&&moved>Math.max(hand?2.2:1,dt*(hand?cfg.threshold:.07))){
+  const width=hand?cfg.pad+cfg.extra*clamp((speed-.25)/1.6,0,1):3;
+  slice(a,p,width);
+ }
+ h.missing=false;h.path.push(p);h.p=p;
  return h;
 }
+
 let pointer=null;
 function mousePoint(e){
  return {x:e.clientX*W/canvas.clientWidth,y:e.clientY*H/canvas.clientHeight,t:performance.now()};
@@ -245,12 +347,16 @@ canvas.onpointermove=e=>{if(mode==='mouse'&&phase==='play'&&pointer===e.pointerI
 canvas.onlostpointercapture=canvas.onpointercancel=canvas.onpointerup=e=>{
  if(mode==='mouse'&&pointer===e.pointerId){pointer=null;hands=[]}
 };
-function slice(a,b){
- const dx=b.x-a.x,dy=b.y-a.y,len=dx*dx+dy*dy;
+function slice(a,b,width=0){
+ const dx=b.x-a.x,dy=b.y-a.y;
  for(const f of objects){
   if(f.hit||f.y>H+f.r*.2)continue;
-  const t=clamp(((f.x-a.x)*dx+(f.y-a.y)*dy)/len,0,1);
-  if(Math.hypot(f.x-a.x-t*dx,f.y-a.y-t*dy)>f.r*1.03)continue;
+  // Sweep the finger relative to the moving fruit, not just its final position.
+  const dt=clamp(elapsed-Math.max(a.clock??elapsed,f.born??0),0,.22);
+  const x0=a.x-f.x+f.vx*dt,y0=a.y-f.y+f.vy*dt-gravity*dt*dt/2;
+  const u=b.x-f.x-x0,v=b.y-f.y-y0;
+  const t=clamp(-(x0*u+y0*v)/(u*u+v*v||1),0,1);
+  if(Math.hypot(x0+t*u,y0+t*v)>f.r+width)continue;
   f.hit=true;count++;combo=elapsed-lastCut<=.8?combo+1:1;lastCut=elapsed;
   maxCombo=Math.max(maxCombo,combo);
   const add=combo>1?15:10;score+=add;
@@ -262,7 +368,7 @@ function slice(a,b){
    drops.push({x:f.x,y:f.y,vx:v*Math.cos(dir)+dx*.45,vy:v*Math.sin(dir)-70,r:rnd(2,10),life:rnd(.27,.63),color:i%5?juice:'white'});
   }
   texts.push({x:clamp(f.x,76,W-76),y:clamp(f.y-42,146,H-50),life:.8,add,combo});
-  tone(760, .10,85,.14);tone(470*Math.pow(1.08,Math.min(combo,9)),.24,1000+combo*45,.13,.025);
+  tone(760, .10,85,.14);tone(470*Math.pow(1.08,Math.min(combo,9)),.24,1000+Math.min(combo,15)*45,.13,.025);
  }
 }
 const gravity=1070;
@@ -275,7 +381,7 @@ function spawn(){
   const x=clamp(center+spread*(i-(n-1)*.5),r*1.4,W-r*1.4);
   const start=x+rnd(-.14,.14)*W,y=H+r+10+i*26;
   const vy=-Math.sqrt(2*gravity*(y-top-rnd(-35,50)));
-  objects.push({x:start,y,r,k,a:rnd(-.6,.6),spin:rnd(-1.55,1.55),vx:(x-start)*gravity/-vy,vy});
+  objects.push({x:start,y,r,k,born:elapsed,a:rnd(-.6,.6),spin:rnd(-1.55,1.55),vx:(x-start)*gravity/-vy,vy});
  }
  wave++;next=elapsed+1.62-stage*.24;
 }
@@ -323,7 +429,7 @@ function trails(now){
     c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);c.stroke();
    }
   }
-  c.globalAlpha=1;
+  c.globalAlpha=h.missing?Math.max(0,1-(now-h.p.t)/profiles[level].gap):1;
   const {x,y}=h.p;
   c.shadowColor='#00efff';c.shadowBlur=16;
   dot(x,y,14,'#00367d');dot(x,y,11,'#00ebff');dot(x,y,7,'white');
@@ -397,4 +503,3 @@ function loop(now){
  paint(now);
 }
 screen('home');requestAnimationFrame(loop);
-
